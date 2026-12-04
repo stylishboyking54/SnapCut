@@ -64,10 +64,10 @@ export function getAccessToken(): string | null {
   return null;
 }
 
-export function saveSession(session: AuthSession) {
+export function saveSession(session: AuthSession, syncSupabase = true) {
   localStorage.setItem(SESSION_KEY, JSON.stringify(session));
   // Keep Supabase browser client in sync so Realtime works after Nest login
-  if (session.access_token && session.refresh_token) {
+  if (syncSupabase && session.access_token && session.refresh_token) {
     try {
       const supabase = createClient();
       void supabase.auth.setSession({
@@ -79,6 +79,28 @@ export function saveSession(session: AuthSession) {
     }
   }
   window.dispatchEvent(new Event('snapcut-auth'));
+}
+
+let authListenerAttached = false;
+if (typeof window !== 'undefined' && !authListenerAttached) {
+  authListenerAttached = true;
+  try {
+    const supabase = createClient();
+    supabase.auth.onAuthStateChange((event: string, supaSession: { access_token?: string; refresh_token?: string } | null) => {
+      if (event === 'TOKEN_REFRESHED' && supaSession?.access_token) {
+        const current = getSession();
+        if (current) {
+          current.access_token = supaSession.access_token;
+          if (supaSession.refresh_token) {
+            current.refresh_token = supaSession.refresh_token;
+          }
+          saveSession(current, false);
+        }
+      }
+    });
+  } catch {
+    /* ignore */
+  }
 }
 
 export function clearSession() {
@@ -147,7 +169,7 @@ export async function ensureFreshToken(): Promise<string | null> {
           if (data.session.refresh_token) {
             session.refresh_token = data.session.refresh_token;
           }
-          saveSession(session);
+          saveSession(session, false);
         }
         return data.session.access_token;
       }
@@ -157,13 +179,14 @@ export async function ensureFreshToken(): Promise<string | null> {
       }
 
       if (session.refresh_token) {
-        const { data: refreshed, error } = await supabase.auth.refreshSession({
-          refresh_token: session.refresh_token,
-        });
+        // Prefer Supabase's internal latest rotated refresh token if it has one
+        const { data: refreshed, error } = data?.session
+          ? await supabase.auth.refreshSession()
+          : await supabase.auth.refreshSession({ refresh_token: session.refresh_token });
         if (refreshed?.session?.access_token) {
           session.access_token = refreshed.session.access_token;
           session.refresh_token = refreshed.session.refresh_token;
-          saveSession(session);
+          saveSession(session, false);
           return refreshed.session.access_token;
         }
         if (error) {
