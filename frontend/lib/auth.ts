@@ -148,6 +148,10 @@ export async function ensureFreshToken(): Promise<string | null> {
   }
 
   // Deduplicate concurrent refresh calls across components/API requests
+  if (Date.now() < rateLimitCooldownUntil) {
+    return session.access_token;
+  }
+
   if (refreshInFlight) {
     return refreshInFlight;
   }
