@@ -91,45 +91,95 @@ export function handleSessionExpired(reason = 'Your session has expired. Please 
   requestSignIn(reason);
 }
 
+let refreshInFlight: Promise<string | null> | null = null;
+let rateLimitCooldownUntil = 0;
+
+function isTokenExpiringSoon(token: string, bufferSeconds = 60): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+    if (typeof payload.exp !== 'number') return false;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    return payload.exp - nowSeconds <= bufferSeconds;
+  } catch {
+    return false;
+  }
+}
+
+function isRateLimitError(error: { status?: number; code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (error.status === 429) return true;
+  if (error.code === 'over_request_rate_limit') return true;
+  const msg = (error.message || '').toLowerCase();
+  return msg.includes('rate limit') || msg.includes('too many requests') || msg.includes('429');
+}
+
 export async function ensureFreshToken(): Promise<string | null> {
   if (typeof window === 'undefined') return null;
   const session = getSession();
   if (!session?.access_token) return null;
 
-  try {
-    const supabase = createClient();
-    const { data } = await supabase.auth.getSession();
-    if (data?.session?.access_token) {
-      if (data.session.access_token !== session.access_token) {
-        session.access_token = data.session.access_token;
-        if (data.session.refresh_token) {
-          session.refresh_token = data.session.refresh_token;
-        }
-        saveSession(session);
-      }
-      return data.session.access_token;
-    }
-
-    if (session.refresh_token) {
-      const { data: refreshed, error } = await supabase.auth.refreshSession({
-        refresh_token: session.refresh_token,
-      });
-      if (refreshed?.session?.access_token) {
-        session.access_token = refreshed.session.access_token;
-        session.refresh_token = refreshed.session.refresh_token;
-        saveSession(session);
-        return refreshed.session.access_token;
-      }
-      if (error) {
-        handleSessionExpired('Your session has expired. Please sign in again.');
-        return null;
-      }
-    }
-  } catch (e) {
-    console.warn('Token freshness check failed:', e);
+  // If the current access token still has plenty of time left, return it without hitting Supabase
+  if (!isTokenExpiringSoon(session.access_token)) {
+    return session.access_token;
   }
 
-  return session.access_token;
+  // Deduplicate concurrent refresh calls across components/API requests
+  if (refreshInFlight) {
+    return refreshInFlight;
+  }
+
+  refreshInFlight = (async () => {
+    try {
+      const supabase = createClient();
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token && !isTokenExpiringSoon(data.session.access_token, 15)) {
+        if (data.session.access_token !== session.access_token) {
+          session.access_token = data.session.access_token;
+          if (data.session.refresh_token) {
+            session.refresh_token = data.session.refresh_token;
+          }
+          saveSession(session);
+        }
+        return data.session.access_token;
+      }
+
+      if (Date.now() < rateLimitCooldownUntil) {
+        return session.access_token;
+      }
+
+      if (session.refresh_token) {
+        const { data: refreshed, error } = await supabase.auth.refreshSession({
+          refresh_token: session.refresh_token,
+        });
+        if (refreshed?.session?.access_token) {
+          session.access_token = refreshed.session.access_token;
+          session.refresh_token = refreshed.session.refresh_token;
+          saveSession(session);
+          return refreshed.session.access_token;
+        }
+        if (error) {
+          if (isRateLimitError(error as { status?: number; code?: string; message?: string })) {
+            // Back off for 30s on 429 instead of logging the user out
+            rateLimitCooldownUntil = Date.now() + 30_000;
+            console.warn('Supabase refresh rate-limited; backing off:', error.message);
+            return session.access_token;
+          }
+          handleSessionExpired('Your session has expired. Please sign in again.');
+          return null;
+        }
+      }
+    } catch (e) {
+      console.warn('Token freshness check failed:', e);
+    } finally {
+      refreshInFlight = null;
+    }
+
+    return session.access_token;
+  })();
+
+  return refreshInFlight;
 }
 
 export async function syncCurrentProfile(): Promise<AuthProfile | null> {
