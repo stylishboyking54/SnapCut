@@ -229,11 +229,14 @@ export class BookingsService {
 
   /** Finish current client and call the next person up (supporting multiple chairs). */
   async advanceQueue(shopId: string, ownerId: string, finishBookingId?: string) {
-    const { data: shop } = await this.supabase
+    const { data: shop, error: shopError } = await this.supabase
       .from('shops')
-      .select('owner_id, avg_service_duration, name, chair_count')
+      .select('*')
       .eq('id', shopId)
       .single();
+    if (shopError) {
+      throw new BadRequestException(shopError.message);
+    }
     if (!shop || shop.owner_id !== ownerId) {
       throw new ForbiddenException('Not your shop');
     }
