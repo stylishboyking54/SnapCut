@@ -133,7 +133,14 @@ export async function ensureFreshToken(): Promise<string | null> {
   refreshInFlight = (async () => {
     try {
       const supabase = createClient();
-      const { data } = await supabase.auth.getSession();
+      const { data, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) {
+        const msg = (sessionError.message || '').toLowerCase();
+        if (msg.includes('refresh_token_already_used') || msg.includes('already used')) {
+          handleSessionExpired('Your session has expired. Please sign in again.');
+          return null;
+        }
+      }
       if (data?.session?.access_token && !isTokenExpiringSoon(data.session.access_token, 15)) {
         if (data.session.access_token !== session.access_token) {
           session.access_token = data.session.access_token;
